@@ -42,6 +42,9 @@ OK = "#8fd3a8"
 CODE_BG = "#0a0c0e"
 USER_BUBBLE = "#231a15"
 MAX_STEPS = 40
+TIER_NAMES = {0: "Бесплатный", 1: "Премиум", 2: "Про", 3: "Ультра", 4: "Омега"}
+IMAGE_MODELS = ("cf_flux_image", "cf_flux_hd", "cf_sdxl", "cf_leonardo")
+IMAGE_RE = re.compile(r"!\[[^\]]*\]\((data:image/[^)\s]+)\)")
 
 
 # --------------------------------------------------------------------------
@@ -76,6 +79,22 @@ def api_chats(api_key):
 
 def api_chat_messages(api_key, chat_id):
     r = requests.get(f"{SITE_URL}/api/chats/{chat_id}/messages", headers=_headers(api_key), timeout=30)
+    return r.status_code, _json(r)
+
+
+def api_new_chat(api_key):
+    r = requests.post(f"{SITE_URL}/api/new_chat", headers=_headers(api_key), timeout=30)
+    return r.status_code, _json(r)
+
+
+def api_send_message(api_key, model, message, chat_id):
+    """Used for image generation (/api/send_message handles image models)."""
+    r = requests.post(
+        f"{SITE_URL}/api/send_message",
+        headers=_headers(api_key),
+        json={"message": message, "model": model, "chat_id": chat_id},
+        timeout=180,
+    )
     return r.status_code, _json(r)
 
 
@@ -257,6 +276,8 @@ async def main(page: ft.Page):
         "api_key": "", "username": "", "model": "groq_gpt_120", "models": [],
         "chat_id": None, "chat_title": "Новый чат", "conversation": [],
         "steps": 0, "busy": False, "file": None, "undo": None,
+        "workspace": "", "tier": 0, "req_today": 0, "img_today": 0,
+        "image_mode": False,
     }
 
     # ======================================================== AUTH / API SETTINGS
@@ -321,7 +342,15 @@ async def main(page: ft.Page):
     confirm_switch = ft.Switch(label="С подтверждением", value=False,
                                label_position=ft.LabelPosition.RIGHT,
                                label_text_style=ft.TextStyle(color=TEXT, size=13))
+    image_switch = ft.Switch(label="Режим картинки", value=False,
+                             label_position=ft.LabelPosition.RIGHT,
+                             label_text_style=ft.TextStyle(color=TEXT, size=13))
     bridge_text = ft.Text("ПК: проверка…", size=11, color=MUTED)
+    workspace_text = ft.Text(os.path.basename(os.getcwd()) or "wosb", size=11,
+                             color=MUTED, max_lines=1,
+                             overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+    profile_tier = ft.Text("", size=11, color=MUTED)
+    profile_limits = ft.Text("", size=11, color=MUTED)
 
     chat_list = ft.ListView(expand=True, spacing=8, padding=4, auto_scroll=True)
 
@@ -345,6 +374,7 @@ async def main(page: ft.Page):
                 [
                     ft.Row([step_text, step_bar], spacing=10),
                     confirm_switch,
+                    image_switch,
                     ft.Container(height=4),
                     ft.Row([
                         ft.Icon(ft.Icons.DESKTOP_WINDOWS, size=14, color=MUTED),
@@ -419,11 +449,11 @@ async def main(page: ft.Page):
                         ft.Container(
                             bgcolor=CARD, border_radius=8,
                             padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                            on_click=lambda e: page.show_dialog(workspace_dialog()),
                             content=ft.Row([
                                 ft.Icon(ft.Icons.FOLDER, size=14, color=MUTED),
-                                ft.Text(os.path.basename(os.getcwd()) or "wosb", size=11,
-                                        color=MUTED, max_lines=1,
-                                        overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                                workspace_text,
+                                ft.Icon(ft.Icons.EDIT, size=12, color=MUTED),
                             ]),
                         ),
                         bridge_text,
@@ -439,6 +469,8 @@ async def main(page: ft.Page):
                             ft.IconButton(icon=ft.Icons.LOGOUT, icon_color=MUTED,
                                           tooltip="Выйти", on_click=lambda e: page.run_task(do_logout)),
                         ]),
+                        profile_tier,
+                        profile_limits,
                     ],
                     spacing=6,
                     expand=True,
@@ -485,6 +517,7 @@ async def main(page: ft.Page):
             await load_models()
             await sync_sessions()
             await refresh_bridge_status()
+            await load_me()
             return True
         auth_fail(data.get("error") or f"Ключ не принят (HTTP {code}).")
         return None
@@ -612,6 +645,12 @@ async def main(page: ft.Page):
                                           size=12, color=MUTED))
         page.close_drawer()
         page.update()
+        # Create the session on the server right away (like the desktop app).
+        if state["api_key"]:
+            code, data = await asyncio.to_thread(api_new_chat, state["api_key"])
+            if code in (200, 201) and data.get("chat_id"):
+                state["chat_id"] = str(data["chat_id"])
+                await sync_sessions()
 
     async def refresh_bridge_status():
         code, data = await asyncio.to_thread(api_bridge_status, state["api_key"])
@@ -626,6 +665,41 @@ async def main(page: ft.Page):
             bridge_text.value = "ПК: статус недоступен"
             bridge_text.color = MUTED
         page.update()
+
+    async def load_me():
+        code, data = await asyncio.to_thread(api_me, state["api_key"])
+        if code == 200 and data.get("ok"):
+            state["tier"] = int(data.get("tier") or 0)
+            state["req_today"] = int(data.get("daily_requests") or 0)
+            state["img_today"] = int(data.get("daily_images") or 0)
+            profile_tier.value = f"Тариф: {TIER_NAMES.get(state['tier'], state['tier'])}"
+            profile_limits.value = (f"Сегодня: {state['req_today']} запросов · "
+                                    f"{state['img_today']} картинок")
+            page.update()
+
+    def workspace_dialog():
+        field = make_field(label="Рабочая директория", value=state["workspace"],
+                           hint_text=r"например: C:\Projects\app или /home/user/app")
+
+        def apply(e=None):
+            state["workspace"] = (field.value or "").strip()
+            name = os.path.basename(state["workspace"].rstrip("\\/"))
+            workspace_text.value = name or state["workspace"] or (os.path.basename(os.getcwd()) or "wosb")
+            page.run_task(store.set, "wosb_workspace", state["workspace"])
+            page.pop_dialog()
+            page.update()
+
+        return ft.AlertDialog(
+            title=ft.Text("Рабочая директория / проект"),
+            content=ft.Column([
+                ft.Text("Передаётся агенту в контексте каждого запроса.", size=12, color=MUTED),
+                field,
+            ], tight=True, spacing=10),
+            actions=[
+                ft.TextButton("Отмена", on_click=lambda e: page.pop_dialog()),
+                ft.Button("Применить", bgcolor=ACCENT, color="#ffffff", on_click=apply),
+            ],
+        )
 
     # ======================================================== BUBBLES
     def make_code_card(lang, code):
@@ -652,14 +726,26 @@ async def main(page: ft.Page):
             ),
         )
 
+    def add_text_with_images(column, body):
+        last = 0
+        for m in IMAGE_RE.finditer(body):
+            before = body[last:m.start()].strip()
+            if before:
+                column.controls.append(ft.Text(before, selectable=True, size=14, color=TEXT))
+            column.controls.append(
+                ft.Image(src=m.group(1), fit=ft.BoxFit.CONTAIN, expand=True, border_radius=8))
+            last = m.end()
+        rest = body[last:].strip()
+        if rest:
+            column.controls.append(ft.Text(rest, selectable=True, size=14, color=TEXT))
+
     def fill_bubble(column, text):
         column.controls.clear()
         for kind, lang, body in split_code_blocks(text):
             if kind == "code":
                 column.controls.append(make_code_card(lang, body))
             elif body.strip():
-                column.controls.append(ft.Text(body.strip(), selectable=True,
-                                               size=14, color=TEXT))
+                add_text_with_images(column, body)
 
     def add_bubble(role, text=""):
         column = ft.Column(spacing=6, tight=True)
@@ -694,6 +780,7 @@ async def main(page: ft.Page):
         text = (input_field.value or "").strip()
         if not text or state["busy"]:
             return
+        state["image_mode"] = bool(image_switch.value)
         if confirm_switch.value:
             async def confirmed(e2=None):
                 page.pop_dialog()
@@ -713,6 +800,12 @@ async def main(page: ft.Page):
             return
         await _send(text)
 
+    def add_step_log(text):
+        row = ft.Row([ft.Text(f"▸ {text}", size=11, color=MUTED)])
+        chat_list.controls.append(row)
+        chat_list.auto_scroll = True
+        return row
+
     async def _send(text):
         state["busy"] = True
         send_btn.disabled = True
@@ -727,9 +820,34 @@ async def main(page: ft.Page):
         state["undo"] = {"text": text, "rows": [user_row, reply_row]}
         state["conversation"].append({"role": "user", "content": text})
         bump_step()
+        add_step_log(f"Шаг {state['steps']}/{MAX_STEPS} · {state['model']}"
+                      + (" · генерация картинки" if state["image_mode"] else ""))
         page.update()
 
+        if state["image_mode"]:
+            img_model = "cf_flux_hd" if state["tier"] >= 4 else "cf_flux_image"
+            code, data = await asyncio.to_thread(
+                api_send_message, state["api_key"], img_model, text, state["chat_id"])
+            ring.visible = False
+            if code == 200 and data.get("reply"):
+                reply = str(data["reply"])
+                if data.get("chat_id"):
+                    state["chat_id"] = str(data["chat_id"])
+                fill_bubble(reply_col, reply)
+                state["conversation"].append({"role": "assistant", "content": reply})
+            else:
+                fill_bubble(reply_col, f"[Ошибка генерации картинки: {data.get('error') or code}]")
+            state["busy"] = False
+            send_btn.disabled = False
+            page.update()
+            await sync_sessions()
+            await load_me()
+            return
+
         history = state["conversation"][-16:]
+        if state["workspace"]:
+            history = ([{"role": "system",
+                         "content": f"Рабочая директория проекта: {state['workspace']}"}] + history)
         queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
 
@@ -864,6 +982,11 @@ async def main(page: ft.Page):
     saved_key = await store.get(K_API_KEY)
     saved_user = await store.get(K_USER)
     saved_model = await store.get(K_MODEL)
+    saved_workspace = await store.get("wosb_workspace")
+    if saved_workspace:
+        state["workspace"] = saved_workspace
+        workspace_text.value = (os.path.basename(str(saved_workspace).rstrip("\\/"))
+                                or str(saved_workspace))
     if saved_model:
         state["model"] = saved_model
         model_dd.value = saved_model
@@ -876,6 +999,7 @@ async def main(page: ft.Page):
         await load_models()
         await sync_sessions()
         await refresh_bridge_status()
+        await load_me()
     else:
         page.update()
 
