@@ -1,12 +1,16 @@
 """WOSB Mobile - Flet client that mirrors the WOSB Code desktop agent.
 
-- API-key authorization (wosb-api//...) against https://ai.wosb-chat.us.ci,
-  checked with GET /api/v1/me and kept in the client storage.
-- Sessions synced with the site (GET /api/chats, GET /api/chats/<id>/messages),
-  messages sent through /api/v1/chat/completions with a chat_id.
-- WOSB Code style UI: sliding navigation drawer, "+ Новый чат", working folder,
-  "СЕССИИ", model indicator, step counter, "С подтверждением" switch,
-  "@" file attachment, Undo.
+Phone-first layout:
+- NavigationDrawer (page.drawer) for "+ Новый чат", working folder, СЕССИИ,
+  Настройки API, bridge status;
+- compact AppBar: menu, session title (ellipsis), model, settings (Шаг X/40,
+  С подтверждением);
+- full-width message bubbles and code cards with horizontal scrolling;
+- bottom input inside SafeArea: @ file, Undo, Send.
+
+Auth: API key wosb-api//... checked with GET /api/v1/me, kept in
+page.client_storage. Sessions sync through /api/chats and
+/api/v1/chat/completions (chat_id).
 """
 
 import asyncio
@@ -128,7 +132,7 @@ def stream_chat(api_key, model, chat_id, messages, on_delta, on_done, on_error):
 
 
 # --------------------------------------------------------------------------
-# Storage: page.client_storage when available, SharedPreferences on Flet 1.x
+# Storage: page.client_storage, SharedPreferences fallback on Flet 1.x
 # --------------------------------------------------------------------------
 class Store:
     def __init__(self, page):
@@ -188,7 +192,6 @@ CODE_RE = re.compile(r"```([A-Za-z0-9_+-]*)\n(.*?)```", re.DOTALL)
 
 
 def split_code_blocks(text):
-    """Return [(kind, language, body)] where kind is 'text' or 'code'."""
     text = text or ""
     parts = []
     last = 0
@@ -258,11 +261,8 @@ async def main(page: ft.Page):
 
     # ======================================================== AUTH / API SETTINGS
     key_field = make_field(
-        label="API-ключ",
-        hint_text="wosb-api//...",
-        password=True,
-        can_reveal_password=True,
-        autofocus=True,
+        label="API-ключ", hint_text="wosb-api//...",
+        password=True, can_reveal_password=True, autofocus=True,
     )
     auth_error = ft.Text("", color=DANGER, size=13)
     auth_status = ft.Text("Ключ берётся в профиле на ai.wosb-chat.us.ci", color=MUTED, size=12)
@@ -301,161 +301,155 @@ async def main(page: ft.Page):
         ),
     )
 
-    # ======================================================== MAIN APP SHELL
+    # ======================================================== MAIN SHELL
     session_title = ft.Text("Новый чат", size=15, weight=ft.FontWeight.BOLD,
-                            color=TEXT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
-    step_text = ft.Text(f"Шаг 0/{MAX_STEPS}", size=11, color=MUTED)
+                            color=TEXT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                            expand=True)
+    step_text = ft.Text(f"Шаг 0/{MAX_STEPS}", size=12, color=MUTED)
+    step_bar = ft.ProgressBar(value=0, color=ACCENT, bgcolor=BORDER, expand=True)
     model_dd = ft.Dropdown(
         options=[ft.DropdownOption(key="groq_gpt_120", text="groq_gpt_120")],
         value="groq_gpt_120",
         dense=True,
-        text_size=12,
+        text_size=11,
         bgcolor=FIELD,
         color=TEXT,
-        border_radius=8,
-        width=170,
-        content_padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+        width=132,
+        content_padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+        border=ft.NoInputBorder(),
     )
-    confirm_switch = ft.Switch(label="С подтверждением", value=False, label_position=ft.LabelPosition.RIGHT,
-                               label_text_style=ft.TextStyle(color=MUTED, size=11))
-    bridge_text = ft.Text("ПК: ��роверка…", size=11, color=MUTED)
+    confirm_switch = ft.Switch(label="С подтверждением", value=False,
+                               label_position=ft.LabelPosition.RIGHT,
+                               label_text_style=ft.TextStyle(color=TEXT, size=13))
+    bridge_text = ft.Text("ПК: проверка…", size=11, color=MUTED)
 
     chat_list = ft.ListView(expand=True, spacing=8, padding=4, auto_scroll=True)
 
     input_field = make_field(
-        hint_text="Задача для WOSB Code…",
+        hint_text="Задача для WOSB Code… (@ файл)",
         multiline=True, min_lines=1, max_lines=4, expand=True,
         shift_enter=True,
     )
     send_btn = ft.IconButton(icon=ft.Icons.SEND, icon_color=ACCENT, tooltip="Отправить")
     at_btn = ft.IconButton(icon=ft.Icons.ATTACH_FILE, icon_color=MUTED, tooltip="@ прикрепить файл")
-    undo_btn = ft.TextButton("Undo", style=ft.ButtonStyle(color={"": MUTED}))
+    undo_btn = ft.IconButton(icon=ft.Icons.UNDO, icon_color=MUTED, tooltip="Undo")
     file_status = ft.Text("", color=MUTED, size=11, expand=True)
     chat_file_btn = ft.Button("В чат", height=30, bgcolor=CARD, color=TEXT, disabled=True)
     server_file_btn = ft.Button("На ПК", height=30, bgcolor=CARD, color=TEXT, disabled=True)
+    file_row = ft.Row([file_status, chat_file_btn, server_file_btn], spacing=6, visible=False)
 
-    def top_bar():
-        return ft.Container(
-            bgcolor=BG,
-            padding=ft.Padding.only(left=10, right=10, top=8, bottom=6),
+    def settings_dialog():
+        return ft.AlertDialog(
+            title=ft.Text("Параметры"),
             content=ft.Column(
                 [
-                    ft.Row(
-                        [
-                            ft.IconButton(icon=ft.Icons.MENU, icon_color=TEXT, tooltip="Меню",
-                                          on_click=lambda e: page.run_task(open_drawer)),
-                            session_title,
-                            ft.Container(expand=True),
-                            ft.Text("•", color=ACCENT, size=14),
-                            model_dd,
-                        ],
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        spacing=4,
-                    ),
-                    ft.Row(
-                        [
-                            step_text,
-                            ft.Container(expand=True),
-                            confirm_switch,
-                        ],
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
+                    ft.Row([step_text, step_bar], spacing=10),
+                    confirm_switch,
+                    ft.Container(height=4),
+                    ft.Row([
+                        ft.Icon(ft.Icons.DESKTOP_WINDOWS, size=14, color=MUTED),
+                        bridge_text,
+                    ]),
                 ],
-                spacing=0,
+                tight=True,
+                spacing=14,
             ),
+            actions=[ft.TextButton("Закрыть", on_click=lambda e: page.pop_dialog())],
         )
 
-    input_bar = ft.Container(
-        bgcolor=SIDEBAR,
-        padding=ft.Padding.only(left=8, right=8, top=6, bottom=8),
-        content=ft.Column(
+    app_bar = ft.Container(
+        bgcolor=BG,
+        padding=ft.Padding.only(left=4, right=8, top=4, bottom=4),
+        content=ft.Row(
             [
-                ft.Row([file_status, chat_file_btn, server_file_btn], spacing=6),
-                ft.Row([at_btn, input_field, send_btn], spacing=2,
-                       vertical_alignment=ft.CrossAxisAlignment.END),
-                ft.Row([undo_btn], alignment=ft.MainAxisAlignment.END),
+                ft.IconButton(icon=ft.Icons.MENU, icon_color=TEXT, tooltip="Меню",
+                              on_click=lambda e: (page.show_drawer(), page.run_task(sync_sessions))),
+                session_title,
+                model_dd,
+                ft.IconButton(icon=ft.Icons.SETTINGS, icon_color=MUTED, tooltip="Параметры",
+                              on_click=lambda e: page.show_dialog(settings_dialog())),
             ],
-            spacing=2,
-            tight=True,
+            spacing=0,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
     )
 
-    main_column = ft.Column(
-        [top_bar(), chat_list, input_bar],
-        expand=True, spacing=0,
+    input_bar = ft.SafeArea(
+        bottom=True,
+        content=ft.Container(
+            bgcolor=SIDEBAR,
+            padding=ft.Padding.only(left=4, right=4, top=4, bottom=2),
+            content=ft.Column(
+                [
+                    file_row,
+                    ft.Row(
+                        [
+                            at_btn,
+                            input_field,
+                            undo_btn,
+                            send_btn,
+                        ],
+                        spacing=0,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
+                    ),
+                ],
+                spacing=2,
+                tight=True,
+            ),
+        ),
     )
 
-    # ------------------------------------------------------------ drawer
+    main_column = ft.Column([app_bar, chat_list, input_bar], expand=True, spacing=0)
+
+    # ======================================================== DRAWER
     sessions_list = ft.ListView(expand=True, spacing=4, padding=0)
-    drawer = ft.Container(
-        left=0, top=0, bottom=0, width=300,
+    drawer_user = ft.Text("", size=11, color=MUTED, expand=True)
+    drawer = ft.NavigationDrawer(
         bgcolor=SIDEBAR,
-        border=ft.Border.only(right=ft.BorderSide(1, BORDER)),
-        padding=14,
-        offset=ft.Offset(-1, 0),
-        animate_offset=ft.Animation(320, ft.AnimationCurve.EASE_OUT_CUBIC),
-        content=ft.Column(
-            [
-                ft.Row([
-                    ft.Text("WOSB Code", size=18, weight=ft.FontWeight.BOLD, color=TEXT),
-                    ft.Container(expand=True),
-                    ft.IconButton(icon=ft.Icons.CLOSE, icon_color=MUTED,
-                                  on_click=lambda e: page.run_task(close_drawer)),
-                ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                ft.Button("+  Новый чат", bgcolor=CARD, color=TEXT, height=40,
-                          on_click=lambda e: page.run_task(new_chat)),
-                ft.Container(
-                    bgcolor=CARD, border_radius=8,
-                    padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-                    content=ft.Row([
-                        ft.Icon(ft.Icons.FOLDER, size=14, color=MUTED),
-                        ft.Text(os.path.basename(os.getcwd()) or "wosb", size=11, color=MUTED,
-                                max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
-                    ]),
+        width=300,
+        controls=[
+            ft.Container(
+                expand=True,
+                padding=ft.Padding.only(left=14, right=14, top=14, bottom=10),
+                content=ft.Column(
+                    [
+                        ft.Text("WOSB Code", size=18, weight=ft.FontWeight.BOLD, color=TEXT),
+                        ft.Button("+  Новый чат", bgcolor=CARD, color=TEXT, height=40,
+                                  on_click=lambda e: page.run_task(new_chat)),
+                        ft.Container(
+                            bgcolor=CARD, border_radius=8,
+                            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                            content=ft.Row([
+                                ft.Icon(ft.Icons.FOLDER, size=14, color=MUTED),
+                                ft.Text(os.path.basename(os.getcwd()) or "wosb", size=11,
+                                        color=MUTED, max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                            ]),
+                        ),
+                        bridge_text,
+                        ft.Container(height=6),
+                        label("СЕССИИ"),
+                        sessions_list,
+                        ft.Divider(color=BORDER),
+                        ft.Button("⚙  Настройки API", bgcolor="transparent", color=TEXT,
+                                  height=36, on_click=lambda e: page.run_task(open_settings)),
+                        ft.Row([
+                            ft.Icon(ft.Icons.PERSON, size=14, color=MUTED),
+                            drawer_user,
+                            ft.IconButton(icon=ft.Icons.LOGOUT, icon_color=MUTED,
+                                          tooltip="Выйти", on_click=lambda e: page.run_task(do_logout)),
+                        ]),
+                    ],
+                    spacing=6,
+                    expand=True,
                 ),
-                bridge_text,
-                ft.Container(height=6),
-                label("СЕССИИ"),
-                sessions_list,
-                ft.Divider(color=BORDER),
-                ft.Button("⚙  Настройки API", bgcolor="transparent", color=TEXT, height=36,
-                          on_click=lambda e: page.run_task(open_settings)),
-                ft.Row([
-                    ft.Icon(ft.Icons.PERSON, size=14, color=MUTED),
-                    ft.Text("", size=11, color=MUTED, expand=True, key="drawer_user"),
-                    ft.IconButton(icon=ft.Icons.LOGOUT, icon_color=MUTED, tooltip="Выйти",
-                                  on_click=lambda e: page.run_task(do_logout)),
-                ]),
-            ],
-            spacing=6,
-            expand=True,
-        ),
+            ),
+        ],
     )
-    drawer_user_text = drawer.content.controls[-1].controls[1]
+    page.drawer = drawer
 
-    scrim = ft.Container(
-        left=0, top=0, right=0, bottom=0,
-        bgcolor="#00000000", visible=True, opacity=0,
-        animate_opacity=ft.Animation(320, ft.AnimationCurve.EASE_OUT),
-        on_click=lambda e: page.run_task(close_drawer),
-    )
-
-    app_view = ft.Stack([main_column, scrim, drawer], expand=True, visible=False)
-
+    app_view = ft.Container(content=main_column, expand=True, visible=False)
     page.add(auth_view, app_view)
-
-    async def open_drawer():
-        drawer.offset = ft.Offset(0, 0)
-        scrim.opacity = 1
-        scrim.bgcolor = "#66000000"
-        await sync_sessions()
-        page.update()
-
-    async def close_drawer():
-        drawer.offset = ft.Offset(-1, 0)
-        scrim.opacity = 0
-        scrim.bgcolor = "#00000000"
-        page.update()
 
     # ======================================================== AUTH LOGIC
     def auth_fail(message):
@@ -486,7 +480,7 @@ async def main(page: ft.Page):
             auth_status.value = ""
             auth_view.visible = False
             app_view.visible = True
-            drawer_user_text.value = "@" + (state["username"] or "user")
+            drawer_user.value = "@" + (state["username"] or "user")
             page.update()
             await load_models()
             await sync_sessions()
@@ -508,7 +502,7 @@ async def main(page: ft.Page):
     paste_btn.on_click = paste_from_clipboard
 
     async def open_settings(e=None):
-        await close_drawer()
+        page.close_drawer()
         key_field.value = state["api_key"]
         auth_view.visible = True
         app_view.visible = False
@@ -522,6 +516,7 @@ async def main(page: ft.Page):
         key_field.value = ""
         chat_list.controls.clear()
         sessions_list.controls.clear()
+        page.close_drawer()
         app_view.visible = False
         auth_view.visible = True
         page.update()
@@ -571,6 +566,8 @@ async def main(page: ft.Page):
         )
 
     async def sync_sessions():
+        if not state["api_key"]:
+            return
         code, data = await asyncio.to_thread(api_chats, state["api_key"])
         if code in (401, 403):
             await do_logout()
@@ -598,7 +595,7 @@ async def main(page: ft.Page):
         else:
             chat_list.controls.append(ft.Text(data.get("error") or "Ошибка загрузки сессии",
                                               size=12, color=DANGER))
-        await close_drawer()
+        page.close_drawer()
         page.update()
 
     async def new_chat(e=None):
@@ -609,17 +606,18 @@ async def main(page: ft.Page):
         state["undo"] = None
         session_title.value = "Новый чат"
         step_text.value = f"Шаг 0/{MAX_STEPS}"
+        step_bar.value = 0
         chat_list.controls.clear()
-        chat_list.controls.append(ft.Text("Новая сессия WOSB Code. Введите задачу.", size=12, color=MUTED))
-        await close_drawer()
+        chat_list.controls.append(ft.Text("Новая сессия WOSB Code. Введите задачу.",
+                                          size=12, color=MUTED))
+        page.close_drawer()
         page.update()
 
     async def refresh_bridge_status():
         code, data = await asyncio.to_thread(api_bridge_status, state["api_key"])
         if code == 200 and data.get("ok"):
             if data.get("pc_online"):
-                host = data.get("hostname") or "ПК"
-                bridge_text.value = f"ПК: онлайн · {host}"
+                bridge_text.value = f"ПК: онлайн · {data.get('hostname') or 'ПК'}"
                 bridge_text.color = OK
             else:
                 bridge_text.value = "ПК: офлайн (файлы останутся на сервере)"
@@ -632,21 +630,25 @@ async def main(page: ft.Page):
     # ======================================================== BUBBLES
     def make_code_card(lang, code):
         return ft.Container(
+            expand=True,
             bgcolor=CODE_BG,
             border=ft.Border.all(1, BORDER),
             border_radius=10,
-            padding=ft.Padding.only(left=10, right=6, top=4, bottom=10),
+            padding=ft.Padding.only(left=10, right=6, top=2, bottom=8),
             content=ft.Column(
                 [
                     ft.Row([
                         ft.Text((lang or "code").upper(), size=10, color=MUTED, expand=True),
-                        ft.Button("Копировать", height=28, bgcolor="#1b1f25", color=TEXT,
+                        ft.Button("Копировать", height=26, bgcolor="#1b1f25", color=TEXT,
                                   action=ft.CopyToClipboard(code)),
                     ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                    ft.Text(code, selectable=True, font_family="monospace",
-                            size=12, color="#d9dee5"),
+                    ft.Row(
+                        [ft.Text(code, selectable=True, font_family="monospace",
+                                 size=12, color="#d9dee5", no_wrap=True)],
+                        scroll=ft.ScrollMode.AUTO,
+                    ),
                 ],
-                spacing=2, tight=True,
+                spacing=0, tight=True,
             ),
         )
 
@@ -656,7 +658,8 @@ async def main(page: ft.Page):
             if kind == "code":
                 column.controls.append(make_code_card(lang, body))
             elif body.strip():
-                column.controls.append(ft.Text(body.strip(), selectable=True, size=14, color=TEXT))
+                column.controls.append(ft.Text(body.strip(), selectable=True,
+                                               size=14, color=TEXT))
 
     def add_bubble(role, text=""):
         column = ft.Column(spacing=6, tight=True)
@@ -665,9 +668,6 @@ async def main(page: ft.Page):
         if role == "user":
             bubble_color, alignment, radius = USER_BUBBLE, ft.MainAxisAlignment.END, \
                 ft.BorderRadius.only(top_left=12, top_right=12, bottom_left=12, bottom_right=4)
-        elif role == "error":
-            bubble_color, alignment, radius = "#2a1414", ft.MainAxisAlignment.START, \
-                ft.BorderRadius.all(12)
         else:
             bubble_color, alignment, radius = CARD, ft.MainAxisAlignment.START, \
                 ft.BorderRadius.only(top_left=12, top_right=12, bottom_left=4, bottom_right=12)
@@ -676,7 +676,8 @@ async def main(page: ft.Page):
             bgcolor=bubble_color,
             border=ft.Border.all(1, BORDER),
             border_radius=radius,
-            padding=12,
+            padding=10,
+            expand=True,
         )
         row = ft.Row([bubble], alignment=alignment)
         chat_list.controls.append(row)
@@ -687,6 +688,7 @@ async def main(page: ft.Page):
     def bump_step():
         state["steps"] = min(state["steps"] + 1, MAX_STEPS)
         step_text.value = f"Шаг {state['steps']}/{MAX_STEPS}"
+        step_bar.value = state["steps"] / MAX_STEPS
 
     async def send_task(e=None):
         text = (input_field.value or "").strip()
@@ -780,6 +782,7 @@ async def main(page: ft.Page):
         if undo.get("kind") == "attach":
             state["file"] = None
             file_status.value = ""
+            file_row.visible = False
             chat_file_btn.disabled = server_file_btn.disabled = True
         else:
             for row in undo.get("rows", []):
@@ -800,15 +803,18 @@ async def main(page: ft.Page):
             files = await file_picker.pick_files(allow_multiple=False, with_data=True)
         except Exception as exc:
             file_status.value = f"Ошибка выбора файла: {exc}"
+            file_row.visible = True
             page.update()
             return
         state["file"] = files[0] if files else None
         if state["file"]:
             file_status.value = f"📎 {state['file'].name}"
+            file_row.visible = True
             chat_file_btn.disabled = server_file_btn.disabled = False
             state["undo"] = {"kind": "attach"}
         else:
             file_status.value = ""
+            file_row.visible = False
         page.update()
 
     at_btn.on_click = on_pick
@@ -864,7 +870,7 @@ async def main(page: ft.Page):
     if saved_key:
         state["api_key"] = saved_key
         state["username"] = saved_user or ""
-        drawer_user_text.value = "@" + (state["username"] or "user")
+        drawer_user.value = "@" + (state["username"] or "user")
         auth_view.visible = False
         app_view.visible = True
         await load_models()
