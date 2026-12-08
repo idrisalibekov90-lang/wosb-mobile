@@ -1,7 +1,7 @@
 [project]
 name = "wosb-mobile"
-version = "1.0.0"
-description = "WOSB Mobile: Flet client for the WOSB AI chat, CLI models and file bridge"
+version = "2.0.0"
+description = "WOSB CORP: mobile receiver for reports, logs and diffs from the WOSB Code desktop AI agent"
 requires-python = ">=3.10"
 dependencies = [
     "flet>=1.0,<2.0",
@@ -13,7 +13,7 @@ Homepage = "https://ai.wosb-chat.us.ci"
 
 [tool.flet]
 org = "com.wosb"
-product = "WOSB Mobile"
+product = "WOSB CORP"
 company = "WOSB"
 copyright = "Copyright (c) 2026 WOSB"
 
